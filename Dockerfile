@@ -16,7 +16,7 @@ RUN pnpm install --frozen-lockfile
 # Copy source
 COPY . .
 
-# Build frontend (Vite) + backend (esbuild)
+# Build frontend (Vite → dist/public) + backend (esbuild → dist/index.js)
 RUN pnpm run build
 
 # ─── Stage 2: Production ──────────────────────────────────────────────────────
@@ -35,8 +35,9 @@ COPY patches/ ./patches/
 RUN pnpm install --frozen-lockfile --prod
 
 # Copy built artifacts from builder stage
+# - dist/index.js  → compiled backend (esbuild)
+# - dist/public/   → compiled frontend (vite), served as static files
 COPY --from=builder /app/dist ./dist
-COPY --from=builder /app/client/dist ./client/dist
 
 # Expose port (Railway injects PORT env var automatically)
 EXPOSE 3000

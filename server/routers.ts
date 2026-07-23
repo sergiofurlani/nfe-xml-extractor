@@ -10,19 +10,17 @@ import {
   authenticateWithSqlServer,
   countNfeByUf,
   extractNfeXmlByUf,
-} from "./sqlserver";
-import {
   checkRateLimitDb,
   recordFailedAttemptDb,
   recordSuccessfulLoginDb,
   getRemainingAttemptsDb,
   cleanupExpiredAttempts,
-} from "./db";
+} from "./sqlserver";
 import { ENV } from "./_core/env";
 
 // ─── Brute-force rate limiter ─────────────────────────────────────────────────
-// Persisted in MySQL (login_attempts table) — survives restarts and works
-// across multiple autoscale instances.
+// Persisted in SQL Server (dbo.app_login_attempts table) — survives restarts
+// and works across multiple instances.
 // Limits: 3 failures within a 10-minute window → 2-hour lockout.
 
 function getClientIp(req: Request): string {

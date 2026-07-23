@@ -10,3 +10,7 @@
 - [x] Gerar um ZIP por estado selecionado com arquivos {CHAVEACESSO}.xml
 - [x] Escrever testes vitest cobrindo login, brute force e extração
 - [x] Salvar checkpoint e publicar
+- [ ] Migrar rate limiting do MySQL para o SQL Server (banco clomee)
+- [ ] Remover dependência do MySQL/Drizzle do projeto
+- [ ] Atualizar DEPLOY.md e .env.example para refletir deploy sem MySQL
+- [ ] Atualizar testes e gerar novo ZIP

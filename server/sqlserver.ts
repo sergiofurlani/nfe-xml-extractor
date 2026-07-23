@@ -12,6 +12,35 @@ const BASE_CONFIG = {
   },
 };
 
+// ─── Admin pool (for rate limiting — uses a dedicated service account) ────────
+// Rate limiting needs a stable connection that does not depend on user credentials.
+// Uses SQLSERVER_USER / SQLSERVER_PASSWORD env vars (a service account with
+// INSERT/UPDATE/DELETE/SELECT on dbo.app_login_attempts only).
+
+let _adminPool: sql.ConnectionPool | null = null;
+
+async function getAdminPool(): Promise<sql.ConnectionPool | null> {
+  if (_adminPool && _adminPool.connected) return _adminPool;
+
+  const user = process.env.SQLSERVER_USER;
+  const password = process.env.SQLSERVER_PASSWORD;
+
+  if (!user || !password) {
+    console.warn("[RateLimit] SQLSERVER_USER/SQLSERVER_PASSWORD not set — rate limiting disabled");
+    return null;
+  }
+
+  try {
+    _adminPool = new sql.ConnectionPool({ ...BASE_CONFIG, user, password });
+    await _adminPool.connect();
+    return _adminPool;
+  } catch (err) {
+    console.warn("[RateLimit] Could not connect admin pool:", err);
+    _adminPool = null;
+    return null;
+  }
+}
+
 // ─── Per-user connection pool ─────────────────────────────────────────────────
 // Each request creates its own pool using the authenticated user's credentials.
 // This ensures that SQL Server permissions are respected per user.
@@ -61,6 +90,126 @@ export async function authenticateWithSqlServer(
       try { await authPool.close(); } catch { /* ignore */ }
     }
   }
+}
+
+// ─── Rate limiting (brute-force protection) ───────────────────────────────────
+// Uses the dbo.app_login_attempts table in the clomee database.
+// Create it once with the SQL in DEPLOY.md before first use.
+
+const MAX_ATTEMPTS = 3;
+const WINDOW_MS = 10 * 60 * 1000;       // 10-minute window
+const LOCKOUT_MS = 2 * 60 * 60 * 1000; // 2-hour lockout
+
+export async function checkRateLimitDb(
+  ip: string
+): Promise<{ blocked: boolean; retryAfterSeconds: number }> {
+  const pool = await getAdminPool();
+  if (!pool) return { blocked: false, retryAfterSeconds: 0 }; // fail open if pool unavailable
+
+  const now = new Date();
+  const req = pool.request();
+  req.input("ip", sql.VarChar(64), ip);
+
+  const result = await req.query<{
+    ip: string;
+    attempt_count: number;
+    window_start: Date;
+    locked_until: Date | null;
+  }>("SELECT TOP 1 ip, attempt_count, window_start, locked_until FROM dbo.app_login_attempts WHERE ip = @ip");
+
+  const record = result.recordset[0];
+  if (!record) return { blocked: false, retryAfterSeconds: 0 };
+
+  if (record.locked_until && now < record.locked_until) {
+    const secs = Math.ceil((record.locked_until.getTime() - now.getTime()) / 1000);
+    return { blocked: true, retryAfterSeconds: secs };
+  }
+
+  if (now.getTime() - record.window_start.getTime() > WINDOW_MS) {
+    const del = pool.request();
+    del.input("ip", sql.VarChar(64), ip);
+    await del.query("DELETE FROM dbo.app_login_attempts WHERE ip = @ip");
+    return { blocked: false, retryAfterSeconds: 0 };
+  }
+
+  return { blocked: false, retryAfterSeconds: 0 };
+}
+
+export async function recordFailedAttemptDb(ip: string): Promise<void> {
+  const pool = await getAdminPool();
+  if (!pool) return;
+
+  const now = new Date();
+  const req = pool.request();
+  req.input("ip", sql.VarChar(64), ip);
+
+  const result = await req.query<{
+    attempt_count: number;
+    window_start: Date;
+  }>("SELECT TOP 1 attempt_count, window_start FROM dbo.app_login_attempts WHERE ip = @ip");
+
+  const record = result.recordset[0];
+
+  if (!record || now.getTime() - record.window_start.getTime() > WINDOW_MS) {
+    const del = pool.request();
+    del.input("ip", sql.VarChar(64), ip);
+    await del.query("DELETE FROM dbo.app_login_attempts WHERE ip = @ip");
+
+    const ins = pool.request();
+    ins.input("ip", sql.VarChar(64), ip);
+    ins.input("count", sql.Int, 1);
+    ins.input("windowStart", sql.DateTime, now);
+    ins.input("lockedUntil", sql.DateTime, null);
+    await ins.query(`
+      INSERT INTO dbo.app_login_attempts (ip, attempt_count, window_start, locked_until)
+      VALUES (@ip, @count, @windowStart, @lockedUntil)
+    `);
+    return;
+  }
+
+  const newCount = record.attempt_count + 1;
+  const lockedUntil = newCount >= MAX_ATTEMPTS ? new Date(now.getTime() + LOCKOUT_MS) : null;
+
+  const upd = pool.request();
+  upd.input("ip", sql.VarChar(64), ip);
+  upd.input("count", sql.Int, newCount);
+  upd.input("lockedUntil", sql.DateTime, lockedUntil);
+  await upd.query(`
+    UPDATE dbo.app_login_attempts
+    SET attempt_count = @count, locked_until = @lockedUntil
+    WHERE ip = @ip
+  `);
+}
+
+export async function recordSuccessfulLoginDb(ip: string): Promise<void> {
+  const pool = await getAdminPool();
+  if (!pool) return;
+  const req = pool.request();
+  req.input("ip", sql.VarChar(64), ip);
+  await req.query("DELETE FROM dbo.app_login_attempts WHERE ip = @ip");
+}
+
+export async function getRemainingAttemptsDb(ip: string): Promise<number> {
+  const pool = await getAdminPool();
+  if (!pool) return MAX_ATTEMPTS;
+
+  const req = pool.request();
+  req.input("ip", sql.VarChar(64), ip);
+  const result = await req.query<{ attempt_count: number }>(
+    "SELECT TOP 1 attempt_count FROM dbo.app_login_attempts WHERE ip = @ip"
+  );
+  const record = result.recordset[0];
+  if (!record) return MAX_ATTEMPTS - 1;
+  return Math.max(0, MAX_ATTEMPTS - record.attempt_count);
+}
+
+export async function cleanupExpiredAttempts(): Promise<void> {
+  const pool = await getAdminPool();
+  if (!pool) return;
+  const cutoff = new Date(Date.now() - Math.max(WINDOW_MS, LOCKOUT_MS));
+  const req = pool.request();
+  req.input("cutoff", sql.DateTime, cutoff);
+  await req.query("DELETE FROM dbo.app_login_attempts WHERE window_start < @cutoff");
 }
 
 // ─── NF-e extraction ──────────────────────────────────────────────────────────
