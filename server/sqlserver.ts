@@ -5,7 +5,14 @@ const BASE_CONFIG = {
   port: 63478,
   database: "clomee",
   options: {
-    encrypt: false,
+    // Encrypt the connection (TLS). The server is reachable over the public
+    // internet (DDNS host), so credentials and NF-e XML data must not travel
+    // in plaintext. trustServerCertificate stays true because this instance
+    // does not present a certificate from a public CA — this still encrypts
+    // the channel, though it does not validate server identity. Prefer
+    // installing a proper certificate on the SQL Server and setting this to
+    // false when possible.
+    encrypt: true,
     trustServerCertificate: true,
     connectTimeout: 30000,
     requestTimeout: 120000, // XMLs podem ser grandes — timeout generoso
@@ -104,7 +111,15 @@ export async function checkRateLimitDb(
   ip: string
 ): Promise<{ blocked: boolean; retryAfterSeconds: number }> {
   const pool = await getAdminPool();
-  if (!pool) return { blocked: false, retryAfterSeconds: 0 }; // fail open if pool unavailable
+  // Fail CLOSED: if the rate-limit store can't be reached (missing
+  // SQLSERVER_USER/PASSWORD or connection failure), the brute-force
+  // protection must not be silently disabled. The caller (routers.ts)
+  // turns this into a denied login attempt.
+  if (!pool) {
+    throw new Error(
+      "Rate limiting indisponível: SQLSERVER_USER/SQLSERVER_PASSWORD não configurados ou falha ao conectar."
+    );
+  }
 
   const now = new Date();
   const req = pool.request();
@@ -253,7 +268,6 @@ export async function countNfeByUf(
         AND DEST_UF IN (${ufParams})
         AND nfeXML IS NOT NULL
         AND CHAVEACESSO IS NOT NULL
-        AND IDE_NATOP <> 'Devolucao de mercadoria'
       GROUP BY DEST_UF
       ORDER BY DEST_UF
     `);
@@ -295,7 +309,6 @@ export async function extractNfeXmlByUf(
         AND DEST_UF = @uf
         AND nfeXML IS NOT NULL
         AND CHAVEACESSO IS NOT NULL
-        AND IDE_NATOP <> 'Devolucao de mercadoria'
       ORDER BY IDE_DEMI
     `);
 

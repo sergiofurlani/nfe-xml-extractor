@@ -1,7 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { appRouter } from "./routers";
+import { appRouter, signToken } from "./routers";
 import type { TrpcContext } from "./_core/context";
-import { SignJWT } from "jose";
 
 // ─── Mocks ────────────────────────────────────────────────────────────────────
 
@@ -21,15 +20,36 @@ vi.mock("./_core/env", () => ({
   },
 }));
 
-// Mock db.ts rate limiting helpers — in-memory state per test run
+// In-memory rate-limit state per test run
 const rateLimitState = new Map<string, { count: number; windowStart: number; lockedUntil: number | null }>();
 const RL_MAX = 3;
 const RL_WINDOW = 10 * 60 * 1000;
 const RL_LOCKOUT = 2 * 60 * 60 * 1000;
 
-vi.mock("./db", () => ({
-  upsertUser: vi.fn(),
-  getUserByOpenId: vi.fn(),
+// Mock sqlserver — this is the actual module routers.ts imports both the
+// rate-limiting helpers AND the NF-e/auth helpers from, so all of it lives
+// in a single vi.mock("./sqlserver", ...) block (previously these were split
+// across a "./db" mock that nothing in routers.ts ever imported from, which
+// left the test suite broken — cleanupExpiredAttempts() at module load threw
+// because the mock it actually resolved against didn't define it).
+const MOCK_ROWS = [
+  { chaveAcesso: "35260712345678000195550040000000011234567890", destUf: "SP", xmlContent: "<nfeProc><NFe><infNFe Id=\"35260712345678000195550040000000011234567890\"/></NFe></nfeProc>" },
+  { chaveAcesso: "35260712345678000195550040000000021234567891", destUf: "SP", xmlContent: "<nfeProc><NFe><infNFe Id=\"35260712345678000195550040000000021234567891\"/></NFe></nfeProc>" },
+];
+
+vi.mock("./sqlserver", () => ({
+  authenticateWithSqlServer: vi.fn().mockImplementation(
+    async (username: string, password: string) =>
+      username === "testuser" && password === "testpass123"
+  ),
+  countNfeByUf: vi.fn().mockResolvedValue([
+    { destUf: "SP", count: 2 },
+    { destUf: "RJ", count: 1 },
+  ]),
+  extractNfeXmlByUf: vi.fn().mockImplementation(
+    async (_u: string, _p: string, _di: Date, _df: Date, uf: string) =>
+      uf === "SP" ? MOCK_ROWS : []
+  ),
   checkRateLimitDb: vi.fn().mockImplementation(async (ip: string) => {
     const now = Date.now();
     const r = rateLimitState.get(ip);
@@ -64,38 +84,13 @@ vi.mock("./db", () => ({
   cleanupExpiredAttempts: vi.fn().mockResolvedValue(undefined),
 }));
 
-// Mock sqlserver — authenticateWithSqlServer returns true for testuser/testpass
-const MOCK_ROWS = [
-  { chaveAcesso: "35260712345678000195550040000000011234567890", destUf: "SP", xmlContent: "<nfeProc><NFe><infNFe Id=\"35260712345678000195550040000000011234567890\"/></NFe></nfeProc>" },
-  { chaveAcesso: "35260712345678000195550040000000021234567891", destUf: "SP", xmlContent: "<nfeProc><NFe><infNFe Id=\"35260712345678000195550040000000021234567891\"/></NFe></nfeProc>" },
-];
-
-vi.mock("./sqlserver", () => ({
-  authenticateWithSqlServer: vi.fn().mockImplementation(
-    async (username: string, password: string) =>
-      username === "testuser" && password === "testpass123"
-  ),
-  countNfeByUf: vi.fn().mockResolvedValue([
-    { destUf: "SP", count: 2 },
-    { destUf: "RJ", count: 1 },
-  ]),
-  extractNfeXmlByUf: vi.fn().mockImplementation(
-    async (_u: string, _p: string, _di: Date, _df: Date, uf: string) =>
-      uf === "SP" ? MOCK_ROWS : []
-  ),
-}));
-
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-const TEST_SECRET = new TextEncoder().encode("test_jwt_secret_for_vitest_only_nfe");
-
+// Uses the real signToken() from routers.ts so tests exercise the same
+// AES-256-GCM encryption path used in production (sqlPassword is never
+// stored in plaintext inside the JWT — see routers.ts).
 async function generateTestToken(username = "testuser", sqlPassword = "testpass123"): Promise<string> {
-  return new SignJWT({ username, sqlPassword })
-    .setProtectedHeader({ alg: "HS256" })
-    .setIssuer("nfe_xml_extractor")
-    .setIssuedAt()
-    .setExpirationTime("8h")
-    .sign(TEST_SECRET);
+  return signToken(username, sqlPassword);
 }
 
 function createCtx(options?: { authToken?: string; ip?: string }): TrpcContext {
