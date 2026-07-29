@@ -268,6 +268,7 @@ export async function countNfeByUf(
         AND DEST_UF IN (${ufParams})
         AND nfeXML IS NOT NULL
         AND CHAVEACESSO IS NOT NULL
+        AND ide_natop <> 'Devolucao de mercadoria'
       GROUP BY DEST_UF
       ORDER BY DEST_UF
     `);
@@ -309,6 +310,7 @@ export async function extractNfeXmlByUf(
         AND DEST_UF = @uf
         AND nfeXML IS NOT NULL
         AND CHAVEACESSO IS NOT NULL
+        AND ide_natop <> 'Devolucao de mercadoria'
       ORDER BY IDE_DEMI
     `);
 
